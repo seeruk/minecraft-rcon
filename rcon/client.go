@@ -1,180 +1,225 @@
 package rcon
 
 import (
-	"bytes"
-	"encoding/binary"
+	"context"
 	"errors"
 	"fmt"
-	"io"
-	"math/rand"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
-
-	"github.com/seeruk/minecraft-rcon/errhandling"
 )
 
-const (
-	PacketIDBadAuth       = -1
-	PayloadMaxSize        = 1460
-	ServerdataAuth        = 3
-	ServerdataExeccommand = 2
-)
+const connectTimeout = 10 * time.Second
 
-type payload struct {
-	packetID   int32  // 4 bytes
-	packetType int32  // 4 bytes
-	packetBody []byte // Varies
+// ErrAuthentication is returned if the server rejects the password.
+var ErrAuthentication = errors.New("authentication unsuccessful")
+
+// Client is an RCON client for Minecraft: Java Edition servers. It's based around the Valve RCON
+// Protocol, see more about the protocol in the Valve Wiki:
+// https://developer.valvesoftware.com/wiki/Source_RCON_Protocol
+//
+// A Client must not be used by more than one goroutine at a time.
+type Client struct {
+	address    string
+	connection net.Conn
+	password   string
 }
 
-func (p *payload) calculatePacketSize() int32 {
-	return int32(len(p.packetBody) + 10)
-}
-
+// NewClient connects to a server, and authenticates with it. It gives up after 10 seconds.
 func NewClient(host string, port int, pass string) (*Client, error) {
-	address := fmt.Sprintf("%s:%d", host, port)
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
 
-	conn, err := net.DialTimeout("tcp", address, 10*time.Second)
-	if err != nil {
-		return nil, err
+	return NewClientContext(ctx, host, port, pass)
+}
+
+// NewClientContext connects to a server, and authenticates with it. It gives up once ctx is done,
+// which has no effect on the client after that.
+func NewClientContext(ctx context.Context, host string, port int, pass string) (*Client, error) {
+	client := &Client{
+		address:  net.JoinHostPort(host, strconv.Itoa(port)),
+		password: pass,
 	}
 
-	client := new(Client)
-	client.connection = conn
-	client.password = pass
-
-	err = client.SendAuthentication(pass)
-	if err != nil {
+	if err := client.connect(ctx); err != nil {
 		return nil, err
 	}
 
 	return client, nil
 }
 
-// Client is an RCON client based around the Valve RCON Protocol, see more about the protocol in the
-// Valve Wiki: https://developer.valvesoftware.com/wiki/Source_RCON_Protocol
-type Client struct {
-	connection net.Conn
-	password   string
-}
-
+// SendAuthentication authenticates with the server, which NewClient and Reconnect already do.
 func (c *Client) SendAuthentication(pass string) error {
-	payload := createPayload(ServerdataAuth, pass)
+	_, err := c.request(newPacket(ServerdataAuth, pass))
 
-	_, err := c.sendPayload(payload)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
+// SendCommand runs a command on the server, and returns its whole response. It waits for as long as
+// the command takes, so use SendCommandContext to limit that.
 func (c *Client) SendCommand(command string) (string, error) {
-	payload := createPayload(ServerdataExeccommand, command)
+	return c.SendCommandContext(context.Background(), command)
+}
 
-	response, err := c.sendPayload(payload)
+// SendCommandContext runs a command on the server, and returns its whole response. If ctx is done
+// before the response is received, the connection is closed, and the command may still be run.
+func (c *Client) SendCommandContext(ctx context.Context, command string) (string, error) {
+	var response string
+
+	err := c.closeWhenDone(ctx, func() error {
+		var err error
+		response, err = c.sendCommand(command)
+
+		return err
+	})
+
+	return response, err
+}
+
+func (c *Client) sendCommand(command string) (string, error) {
+	request := newPacket(ServerdataExeccommand, command)
+
+	response, err := c.request(request)
 	if err != nil {
 		return "", err
 	}
 
-	// Trim null bytes
-	response.packetBody = bytes.Trim(response.packetBody, "\x00")
+	// Only a full packet can have more after it
+	if !response.isFull() {
+		return strings.TrimSpace(response.body), nil
+	}
 
-	return strings.TrimSpace(string(response.packetBody)), nil
+	rest, err := c.receiveRest(request.id)
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(response.body + rest), nil
 }
 
+// Reconnect replaces the connection to the server with a new one, e.g. if it was dropped. It gives
+// up after 10 seconds.
 func (c *Client) Reconnect() error {
-	conn, err := net.DialTimeout("tcp",
-		c.connection.RemoteAddr().String(), 10*time.Second)
+	// It's normal for this to fail, as the connection may already be broken
+	_ = c.connection.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
+
+	return c.connect(ctx)
+}
+
+// Close closes the connection to the server.
+func (c *Client) Close() error {
+	return c.connection.Close()
+}
+
+func (c *Client) connect(ctx context.Context) error {
+	var dialer net.Dialer
+
+	conn, err := dialer.DialContext(ctx, "tcp", c.address)
 	if err != nil {
 		return err
 	}
 
 	c.connection = conn
 
-	err = c.SendAuthentication(c.password)
+	err = c.closeWhenDone(ctx, func() error {
+		return c.SendAuthentication(c.password)
+	})
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
 
 	return nil
 }
 
-func (c *Client) sendPayload(request *payload) (*payload, error) {
-	packet, err := createPacketFromPayload(request)
-	if err != nil {
-		return nil, err
+// closeWhenDone runs an operation that uses the connection, and closes the connection if ctx is
+// done before the operation is.
+func (c *Client) closeWhenDone(ctx context.Context, operation func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	_, err = c.connection.Write(packet)
-	if err != nil {
-		return nil, err
+	// Closing the connection stops any reads and writes that are waiting. It couldn't be used again
+	// anyway, because the response could still arrive, and be read as the next command's.
+	stop := context.AfterFunc(ctx, func() { _ = c.connection.Close() })
+	defer stop()
+
+	err := operation()
+	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+		return ctx.Err()
 	}
 
-	response, err := createPayloadFromPacket(c.connection)
-	if err != nil {
-		return nil, err
+	return err
+}
+
+// request sends a packet, and returns the first packet of the server's response.
+func (c *Client) request(request packet) (packet, error) {
+	if err := c.send(request); err != nil {
+		return packet{}, err
 	}
 
-	if response.packetID == PacketIDBadAuth {
-		return nil, errors.New("Authentication unsuccessful")
+	return c.receive(request.id)
+}
+
+func (c *Client) send(request packet) error {
+	encoded, err := request.encode()
+	if err != nil {
+		return err
+	}
+
+	// The server expects each read to be exactly one packet, so it has to be sent in one write
+	_, err = c.connection.Write(encoded)
+
+	return err
+}
+
+// receive reads the next packet, which must be a response to one of the given packet IDs.
+func (c *Client) receive(ids ...int32) (packet, error) {
+	response, err := decodePacket(c.connection)
+	if err != nil {
+		return packet{}, err
+	}
+
+	if response.id == PacketIDBadAuth {
+		return packet{}, ErrAuthentication
+	}
+
+	if !slices.Contains(ids, response.id) {
+		return packet{}, fmt.Errorf("unexpected response packet ID %d", response.id)
 	}
 
 	return response, nil
 }
 
-func createPacketFromPayload(payload *payload) ([]byte, error) {
-	var buf bytes.Buffer
+// receiveRest reads what's left of a response, after its first packet.
+func (c *Client) receiveRest(id int32) (string, error) {
+	// Nothing marks the last packet of a response. The server handles requests in order though, so
+	// the response is finished once the server responds to another request. That request's type
+	// isn't one the server knows, so it does nothing but respond. It can't be sent along with the
+	// command, because the server closes the connection if it reads two packets at once.
+	end := newPacket(ServerdataResponseValue, "")
 
-	binary.Write(&buf, binary.LittleEndian, payload.calculatePacketSize())
-	binary.Write(&buf, binary.LittleEndian, payload.packetID)
-	binary.Write(&buf, binary.LittleEndian, payload.packetType)
-	binary.Write(&buf, binary.LittleEndian, payload.packetBody)
-	binary.Write(&buf, binary.LittleEndian, [2]byte{})
-
-	if buf.Len() >= PayloadMaxSize {
-		return nil, fmt.Errorf("Payload exceeded maximum allowed size of %d.", PayloadMaxSize)
+	if err := c.send(end); err != nil {
+		return "", err
 	}
 
-	return buf.Bytes(), nil
-}
+	var rest strings.Builder
 
-func createPayload(packetType int, body string) *payload {
-	return &payload{
-		packetID:   rand.Int31(),
-		packetType: int32(packetType),
-		packetBody: []byte(body),
+	for {
+		response, err := c.receive(id, end.id)
+		if err != nil {
+			return "", err
+		}
+
+		if response.id == end.id {
+			return rest.String(), nil
+		}
+
+		rest.WriteString(response.body)
 	}
-}
-
-func createPayloadFromPacket(packetReader io.Reader) (*payload, error) {
-	var packetSize int32
-	var packetID int32
-	var packetType int32
-
-	errs := errhandling.NewStack()
-
-	// Read packetSize, packetID, and packetType
-	errs.Add(binary.Read(packetReader, binary.LittleEndian, &packetSize))
-	errs.Add(binary.Read(packetReader, binary.LittleEndian, &packetID))
-	errs.Add(binary.Read(packetReader, binary.LittleEndian, &packetType))
-
-	if !errs.Empty() {
-		return nil, errors.New("createPayloadFromPacket: Failed reading bytes")
-	}
-
-	// Body size length is packet size without the empty string byte at the end
-	packetBody := make([]byte, packetSize-8)
-
-	_, err := io.ReadFull(packetReader, packetBody)
-	if err != nil {
-		return nil, err
-	}
-
-	result := new(payload)
-	result.packetID = packetID
-	result.packetType = packetType
-	result.packetBody = packetBody
-
-	return result, nil
 }
